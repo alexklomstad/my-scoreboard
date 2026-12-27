@@ -154,6 +154,21 @@
       background: rgba(59, 130, 246, 0.22);
       color: #93c5fd;
     }
+    .pin-btn {
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 0.12rem 0.5rem;
+      font-size: 0.68rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .pin-btn.pinned {
+      background: rgba(251, 191, 36, 0.16);
+      border-color: rgba(251, 191, 36, 0.55);
+      color: var(--hot);
+    }
     .team-row {
       display: flex;
       justify-content: space-between;
@@ -303,10 +318,79 @@
       ncaaw: "basketball/womens-college-basketball"
     };
 
+    const PIN_STORAGE_KEY = "sports_dashboard_pinned_events_v1";
+
     let activeFilter = "all";
+    let activePinDayKey = getLocalDayKey();
     const gamesByLeague = new Map();
     const failedLeagues = new Set();
     let pollTimer = null;
+
+    function getLocalDayKey(date = new Date()) {
+      const y = date.getFullYear();
+      const m = String(date.getMonth() + 1).padStart(2, "0");
+      const d = String(date.getDate()).padStart(2, "0");
+      return `${y}-${m}-${d}`;
+    }
+
+    function savePinnedIds(idSet, dayKey = getLocalDayKey()) {
+      try {
+        localStorage.setItem(
+          PIN_STORAGE_KEY,
+          JSON.stringify({ dayKey, ids: Array.from(idSet) })
+        );
+      } catch (_) {
+        // Ignore storage quota or private-mode errors
+      }
+    }
+
+    function loadPinnedIds() {
+      const todayKey = getLocalDayKey();
+      try {
+        const raw = localStorage.getItem(PIN_STORAGE_KEY);
+        if (!raw) return new Set();
+        const parsed = JSON.parse(raw);
+
+        if (Array.isArray(parsed)) {
+          savePinnedIds(new Set(), todayKey);
+          return new Set();
+        }
+        if (parsed?.dayKey !== todayKey) {
+          localStorage.removeItem(PIN_STORAGE_KEY);
+          return new Set();
+        }
+        return new Set(Array.isArray(parsed.ids) ? parsed.ids.map(String) : []);
+      } catch (_) {
+        return new Set();
+      }
+    }
+
+    const pinnedEventIds = loadPinnedIds();
+
+    function syncPinnedDayRollover() {
+      const todayKey = getLocalDayKey();
+      if (todayKey !== activePinDayKey) {
+        activePinDayKey = todayKey;
+        pinnedEventIds.clear();
+        try {
+          localStorage.removeItem(PIN_STORAGE_KEY);
+        } catch (_) {
+          // Ignore storage errors
+        }
+      }
+    }
+
+    function togglePinEvent(eventId) {
+      syncPinnedDayRollover();
+      const key = String(eventId);
+      if (pinnedEventIds.has(key)) {
+        pinnedEventIds.delete(key);
+      } else {
+        pinnedEventIds.add(key);
+      }
+      savePinnedIds(pinnedEventIds, activePinDayKey);
+      renderDashboard();
+    }
 
     const filterBarEl = document.getElementById("filter-bar");
     const warningsEl = document.getElementById("warnings");
@@ -712,6 +796,18 @@
         header.appendChild(badges);
       }
 
+      if (!favMatch && event?.id !== undefined) {
+        const eventId = String(event.id);
+        const isPinned = pinnedEventIds.has(eventId);
+        const pinBtn = document.createElement("button");
+        pinBtn.type = "button";
+        pinBtn.className = `pin-btn ${isPinned ? "pinned" : ""}`;
+        pinBtn.textContent = isPinned ? "Pinned" : "Pin";
+        pinBtn.setAttribute("aria-pressed", String(isPinned));
+        pinBtn.addEventListener("click", () => togglePinEvent(eventId));
+        header.appendChild(pinBtn);
+      }
+
       card.append(
         header,
         renderCompetitorRow(first, state, favMatch?.teamId, league.type),
@@ -721,6 +817,7 @@
     }
 
     function renderDashboard() {
+      syncPinnedDayRollover();
       warningsEl.textContent = "";
       if (failedLeagues.size > 0) {
         const warn = document.createElement("div");
@@ -760,8 +857,19 @@
           return (stateOrder[a.state] ?? 9) - (stateOrder[b.state] ?? 9);
         });
 
+      const isPinnedNonFav = (g) =>
+        g.favMatch === null && pinnedEventIds.has(String(g.event?.id));
+
+      const pinnedGames = visible
+        .filter(isPinnedNonFav)
+        .sort((a, b) => {
+          const stateDiff = (stateOrder[a.state] ?? 9) - (stateOrder[b.state] ?? 9);
+          if (stateDiff !== 0) return stateDiff;
+          return b.priority - a.priority;
+        });
+
       const otherGames = visible
-        .filter((g) => g.favMatch === null)
+        .filter((g) => g.favMatch === null && !isPinnedNonFav(g))
         .sort((a, b) => {
           if (!hasLiveGames && a.state === "pre" && b.state === "pre") {
             const timeA = Date.parse(a.event.date || "") || Number.MAX_SAFE_INTEGER;
@@ -783,10 +891,23 @@
         }
       }
 
+      if (pinnedGames.length > 0) {
+        const pinnedHeading = document.createElement("div");
+        pinnedHeading.className = "section-title";
+        pinnedHeading.textContent = "Pinned Games";
+        dashboardEl.appendChild(pinnedHeading);
+
+        for (const item of pinnedGames) {
+          const card = createGameCard(item);
+          if (card) dashboardEl.appendChild(card);
+        }
+      }
+
       if (otherGames.length > 0) {
         const otherHeading = document.createElement("div");
         otherHeading.className = "section-title";
-        otherHeading.textContent = favGames.length > 0 ? "Top Games" : "Games";
+        otherHeading.textContent =
+          favGames.length > 0 || pinnedGames.length > 0 ? "Top Games" : "Games";
         dashboardEl.appendChild(otherHeading);
 
         for (const item of otherGames) {
@@ -1021,6 +1142,7 @@
     }
 
     async function refreshAll() {
+      syncPinnedDayRollover();
       lastUpdatedEl.textContent = "Updating...";
       await Promise.all(
         CONFIG.leagues.map((league, idx) => fetchLeague(league, idx))
@@ -1049,6 +1171,7 @@
 
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible") {
+        syncPinnedDayRollover();
         refreshAll();
         startPolling();
       } else {
